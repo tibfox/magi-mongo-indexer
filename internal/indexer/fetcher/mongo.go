@@ -312,8 +312,16 @@ func processContract(
 	for cursor.Next(ctx) {
 		var doc MongoContractState
 		if err := cursor.Decode(&doc); err != nil {
-			log.Printf("[mongo] failed to decode document: %v", err)
-			continue
+			// INDEXER-DECODE-SKIP-1 (row 96b): this used to `continue`, so the
+			// documents after it advanced the cursor past it and its logs were
+			// never indexed (wrong history, silently). Stop the batch here and
+			// keep the cursor below this document: it is retried every pass
+			// and logged until the schema is fixed.
+			if h, ok := rawBlockHeight(cursor.Current); ok && h > 0 && maxBlockHeight >= h {
+				maxBlockHeight = h - 1
+			}
+			log.Printf("[mongo] ERROR: undecodable contract output for %s (cursor held below it, retried next pass): %v", contract.Address, err)
+			break
 		}
 
 		// Process each result that has logs, matching with corresponding input
@@ -445,7 +453,13 @@ func scanForDiscovery(
 	for cursor.Next(ctx) {
 		var doc MongoContractState
 		if err := cursor.Decode(&doc); err != nil {
-			continue
+			// Row 96b, discovery scan: as above, never advance past a document
+			// that did not decode (a contract instance would never be found).
+			if h, ok := rawBlockHeight(cursor.Current); ok && h > 0 && maxBlock >= h {
+				maxBlock = h - 1
+			}
+			log.Printf("[mongo] ERROR: undecodable contract output during discovery for %s (scan held below it): %v", template.DiscoverEvent, err)
+			break
 		}
 
 		if doc.BlockHeight > maxBlock {
@@ -552,4 +566,22 @@ func ParseMongoLog(logData string) (map[string]interface{}, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// rawBlockHeight reads block_height from a raw document the struct decoder
+// rejected (row 96b), so the cursor can be held just below it.
+func rawBlockHeight(raw bson.Raw) (uint64, bool) {
+	v, err := raw.LookupErr("block_height")
+	if err != nil {
+		return 0, false
+	}
+	switch v.Type {
+	case bson.TypeInt64:
+		return uint64(v.Int64()), v.Int64() >= 0
+	case bson.TypeInt32:
+		return uint64(v.Int32()), v.Int32() >= 0
+	case bson.TypeDouble:
+		return uint64(v.Double()), v.Double() >= 0
+	}
+	return 0, false
 }
