@@ -107,7 +107,10 @@ func ParseLog(mapping types.EventMapping, logStr string) map[string]interface{} 
 			if _, err := fmt.Sscanf(idx, "%d", &pos); err != nil {
 				continue
 			}
-			if pos >= len(parts) {
+			// INDEXER-PARSELOG-NEG-INDEX-PANIC-1 (row 88): a negative index in
+			// the mapping config ("-1") passed this bound and panicked on
+			// parts[pos], crashing the indexer on the first matching log.
+			if pos < 0 || pos >= len(parts) {
 				continue
 			}
 
