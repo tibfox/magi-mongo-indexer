@@ -1,0 +1,179 @@
+# ===============================
+# MAGI DATASTORE - AUTO-DISCOVERED MAPPINGS
+# ===============================
+#
+# Any contract that emits "init_magi_datastore" is registered and all its
+# events are indexed from then on (testnet and mainnet deployments alike).
+# Rows carry indexer_contract_id to tell deployments apart.
+#
+# The indexer maps the tree only: project, type, category, record, version,
+# hash, writer, block, and the fixed fields of the metadata documents. Record
+# contents ("d") and the metadata "ext" field are opaque: the contract logs
+# them as strings and they are stored here byte for byte as TEXT
+# (sha256(data) = hash). Clients decode them.
+# ===============================
+
+contracts:
+  - discoverEvent: "init_magi_datastore"
+    events:
+      - log_type: "init_magi_datastore"
+        table: "magi_datastore_init_events"
+        schema:
+          owner: string
+          version: numeric
+        parse: "json"
+        fields:
+          owner: "$.attributes.owner"
+          version: "$.attributes.version"
+
+      - log_type: "ds_project"
+        table: "magi_datastore_project_events"
+        schema:
+          project: string
+          mode: string
+          owner: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          mode: "$.attributes.mode"
+          owner: "$.attributes.owner"
+
+      # Write permission granted (enabled true) or revoked (false) by the
+      # project owner. type/category/record are "" above the scope's level;
+      # scope is as written ("p:*", "p:t:*", "p:t:c:*" or "p:t:c:r").
+      - log_type: "ds_grant"
+        table: "magi_datastore_grant_events"
+        schema:
+          project: string
+          type: string
+          category: string
+          record: string
+          scope: string
+          address: string
+          enabled: bool
+          by_address: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          type: "$.attributes.t"
+          category: "$.attributes.c"
+          record: "$.attributes.r"
+          scope: "$.attributes.scope"
+          address: "$.attributes.addr"
+          enabled: "$.attributes.on"
+          by_address: "$.attributes.by"
+
+      # Metadata document of a tree node (project, type, category or
+      # record), one column per fixed field. type/category/record are ""
+      # above the node's level; all fields "" when it was cleared. tags is
+      # a comma list (tags never contain commas); ext is opaque text.
+      - log_type: "ds_meta"
+        table: "magi_datastore_meta_events"
+        schema:
+          project: string
+          type: string
+          category: string
+          record: string
+          displayname: string
+          description: string
+          imageurl: string
+          version: string
+          license: string
+          sourceurl: string
+          formaturl: string
+          tags: string
+          language: string
+          status: string
+          ext: string
+          by_address: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          type: "$.attributes.t"
+          category: "$.attributes.c"
+          record: "$.attributes.r"
+          displayname: "$.attributes.displayname"
+          description: "$.attributes.description"
+          imageurl: "$.attributes.imageurl"
+          version: "$.attributes.version"
+          license: "$.attributes.license"
+          sourceurl: "$.attributes.sourceurl"
+          formaturl: "$.attributes.formaturl"
+          tags: "$.attributes.tags"
+          language: "$.attributes.language"
+          status: "$.attributes.status"
+          ext: "$.attributes.ext"
+          by_address: "$.attributes.by"
+
+      # A project changed hands (transferProject + acceptProject).
+      - log_type: "ds_project_owner"
+        table: "magi_datastore_project_owner_events"
+        schema:
+          project: string
+          previous_owner: string
+          new_owner: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          previous_owner: "$.attributes.prev"
+          new_owner: "$.attributes.new"
+
+      - log_type: "ds_put"
+        table: "magi_datastore_put_events"
+        schema:
+          project: string
+          type: string
+          category: string
+          record: string
+          version: numeric
+          hash: string
+          data: string
+          by_address: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          type: "$.attributes.t"
+          category: "$.attributes.c"
+          record: "$.attributes.r"
+          version: "$.attributes.v"
+          hash: "$.attributes.h"
+          data: "$.attributes.d"
+          by_address: "$.attributes.by"
+
+      - log_type: "ds_del"
+        table: "magi_datastore_del_events"
+        schema:
+          project: string
+          type: string
+          category: string
+          record: string
+          version: numeric
+          by_address: string
+        parse: "json"
+        fields:
+          project: "$.attributes.p"
+          type: "$.attributes.t"
+          category: "$.attributes.c"
+          record: "$.attributes.r"
+          version: "$.attributes.v"
+          by_address: "$.attributes.by"
+
+      - log_type: "ds_owner"
+        table: "magi_datastore_owner_events"
+        schema:
+          previous_owner: string
+          new_owner: string
+        parse: "json"
+        fields:
+          previous_owner: "$.attributes.prev"
+          new_owner: "$.attributes.new"
+
+      - log_type: "ds_paused"
+        table: "magi_datastore_paused_events"
+        schema:
+          paused: bool
+          by_address: string
+        parse: "json"
+        fields:
+          paused: "$.attributes.paused"
+          by_address: "$.attributes.by"
