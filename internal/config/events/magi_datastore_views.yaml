@@ -1,0 +1,221 @@
+# ================================
+# MAGI DATASTORE - Database Views
+# ================================
+# Generic for every project: the views follow the tree
+# project:type:category:record and nothing else. Record contents (data) and
+# the metadata "ext" field are opaque TEXT, stored byte for byte as the
+# contract logged them (sha256(data) = hash); no view parses them. The fixed
+# fields of the metadata documents (displayname, description, imageurl, ...)
+# are real columns.
+# Order matters: later views read earlier ones, so keep them in one file.
+
+views:
+
+  # One row per discovered datastore contract
+  - name: magi_datastore_contracts
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_contracts AS
+      SELECT
+        i.indexer_contract_id AS contract_id,
+        COALESCE(o.new_owner, i.owner) AS owner,
+        i.version,
+        i.indexer_block_height AS init_block,
+        i.indexer_ts AS init_ts,
+        COALESCE(p.paused, false) AS paused
+      FROM magi_datastore_init_events i
+      LEFT JOIN LATERAL (
+        SELECT new_owner FROM magi_datastore_owner_events e
+        WHERE e.indexer_contract_id = i.indexer_contract_id
+        ORDER BY e.indexer_block_height DESC, e.indexer_id DESC LIMIT 1
+      ) o ON true
+      LEFT JOIN LATERAL (
+        SELECT paused FROM magi_datastore_paused_events e
+        WHERE e.indexer_contract_id = i.indexer_contract_id
+        ORDER BY e.indexer_block_height DESC, e.indexer_id DESC LIMIT 1
+      ) p ON true;
+
+  # Current write grants: who may write where, besides the project owner
+  - name: magi_datastore_grants
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_grants AS
+      SELECT contract_id, project, type, category, record, scope, address,
+        granted_by, since_block, since_ts FROM (
+        SELECT DISTINCT ON (indexer_contract_id, scope, address)
+          indexer_contract_id AS contract_id, project,
+          NULLIF(type, '') AS type, NULLIF(category, '') AS category, NULLIF(record, '') AS record,
+          scope, address, enabled, by_address AS granted_by,
+          indexer_block_height AS since_block, indexer_ts AS since_ts
+        FROM magi_datastore_grant_events
+        ORDER BY indexer_contract_id, scope, address, indexer_block_height DESC, indexer_id DESC
+      ) g WHERE enabled;
+
+  # Current metadata document of every tree node, one column per field.
+  # level: project | type | category | record. Empty strings become NULL;
+  # cleared documents are left out.
+  - name: magi_datastore_meta
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_meta AS
+      SELECT contract_id, project, type, category, record, level, path,
+        displayname, description, imageurl, version, license, sourceurl, formaturl,
+        tags, language, status, ext, updated_by, updated_block, updated_ts
+      FROM (
+        SELECT DISTINCT ON (indexer_contract_id, project, COALESCE(type, ''), COALESCE(category, ''), COALESCE(record, ''))
+          indexer_contract_id AS contract_id, project,
+          NULLIF(type, '') AS type, NULLIF(category, '') AS category, NULLIF(record, '') AS record,
+          CASE WHEN COALESCE(type, '') = '' THEN 'project'
+               WHEN COALESCE(category, '') = '' THEN 'type'
+               WHEN COALESCE(record, '') = '' THEN 'category'
+               ELSE 'record' END AS level,
+          project
+            || CASE WHEN COALESCE(type, '') = '' THEN '' ELSE ':' || type END
+            || CASE WHEN COALESCE(category, '') = '' THEN '' ELSE ':' || category END
+            || CASE WHEN COALESCE(record, '') = '' THEN '' ELSE ':' || record END AS path,
+          NULLIF(displayname, '') AS displayname, NULLIF(description, '') AS description,
+          NULLIF(imageurl, '') AS imageurl, NULLIF(version, '') AS version,
+          NULLIF(license, '') AS license, NULLIF(sourceurl, '') AS sourceurl,
+          NULLIF(formaturl, '') AS formaturl, NULLIF(tags, '') AS tags,
+          NULLIF(language, '') AS language, NULLIF(status, '') AS status,
+          NULLIF(ext, '') AS ext,
+          by_address AS updated_by, indexer_block_height AS updated_block, indexer_ts AS updated_ts
+        FROM magi_datastore_meta_events
+        ORDER BY indexer_contract_id, project, COALESCE(type, ''), COALESCE(category, ''), COALESCE(record, ''),
+          indexer_block_height DESC, indexer_id DESC
+      ) m
+      WHERE displayname IS NOT NULL;
+
+  # One row per tag of a node: search by tag across all projects and levels
+  - name: magi_datastore_tags
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_tags AS
+      SELECT m.contract_id, t.tag, m.level, m.path, m.project, m.type, m.category, m.record,
+        m.displayname, m.imageurl, m.status
+      FROM magi_datastore_meta m
+      CROSS JOIN LATERAL unnest(string_to_array(m.tags, ',')) AS t(tag)
+      WHERE m.tags IS NOT NULL;
+
+  # Full history of every record (puts and deletes)
+  - name: magi_datastore_history
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_history AS
+      SELECT indexer_contract_id AS contract_id, project, type, category, record,
+        project || ':' || type || ':' || category || ':' || record AS path,
+        version, hash, data, false AS deleted, by_address,
+        indexer_block_height AS block, indexer_ts AS ts, indexer_tx_hash AS tx, indexer_id
+      FROM magi_datastore_put_events
+      UNION ALL
+      SELECT indexer_contract_id, project, type, category, record,
+        project || ':' || type || ':' || category || ':' || record,
+        version, NULL, NULL, true, by_address,
+        indexer_block_height, indexer_ts, indexer_tx_hash, indexer_id
+      FROM magi_datastore_del_events;
+
+  # Current records: the newest version of every path, deleted ones left out.
+  # Versions only rise (a delete leaves a tombstone), so version decides.
+  # The record's own metadata document, if it has one, comes along.
+  - name: magi_datastore_records
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_records AS
+      SELECT l.contract_id, l.project, l.type, l.category, l.record, l.path, l.version, l.hash, l.data,
+        l.by_address AS written_by, l.block AS updated_block, l.ts AS updated_ts, l.tx AS updated_tx,
+        m.displayname, m.description, m.imageurl, m.tags, m.status
+      FROM (
+        SELECT DISTINCT ON (contract_id, project, type, category, record) *
+        FROM magi_datastore_history
+        ORDER BY contract_id, project, type, category, record, version DESC, block DESC, indexer_id DESC
+      ) l
+      LEFT JOIN magi_datastore_meta m
+        ON m.contract_id = l.contract_id AND m.level = 'record' AND m.path = l.path
+      WHERE NOT l.deleted;
+
+  # Projects with owner, mode, metadata and counts
+  - name: magi_datastore_projects
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_projects AS
+      SELECT p.contract_id, p.project, COALESCE(o.new_owner, p.owner) AS owner, p.mode,
+        m.displayname, m.description, m.imageurl, m.version, m.license, m.sourceurl,
+        m.formaturl, m.tags, m.language, m.status, m.ext,
+        COALESCE(r.types, 0) AS types, COALESCE(r.categories, 0) AS categories,
+        COALESCE(r.records, 0) AS records,
+        p.created_block, p.created_ts, r.updated_ts
+      FROM (
+        SELECT DISTINCT ON (indexer_contract_id, project)
+          indexer_contract_id AS contract_id, project, mode, owner,
+          indexer_block_height AS created_block, indexer_ts AS created_ts
+        FROM magi_datastore_project_events
+        ORDER BY indexer_contract_id, project, indexer_block_height, indexer_id
+      ) p
+      LEFT JOIN LATERAL (
+        SELECT new_owner FROM magi_datastore_project_owner_events e
+        WHERE e.indexer_contract_id = p.contract_id AND e.project = p.project
+        ORDER BY e.indexer_block_height DESC, e.indexer_id DESC LIMIT 1
+      ) o ON true
+      LEFT JOIN magi_datastore_meta m
+        ON m.contract_id = p.contract_id AND m.project = p.project AND m.level = 'project'
+      LEFT JOIN (
+        SELECT contract_id, project,
+          COUNT(DISTINCT type) AS types,
+          COUNT(DISTINCT type || ':' || category) AS categories,
+          COUNT(*) AS records, MAX(updated_ts) AS updated_ts
+        FROM magi_datastore_records GROUP BY contract_id, project
+      ) r ON r.contract_id = p.contract_id AND r.project = p.project;
+
+  # Types of each project: those with records and those that only have metadata
+  - name: magi_datastore_types
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_types AS
+      SELECT COALESCE(r.contract_id, m.contract_id) AS contract_id,
+        COALESCE(r.project, m.project) AS project,
+        COALESCE(r.type, m.type) AS type,
+        COALESCE(r.project, m.project) || ':' || COALESCE(r.type, m.type) AS path,
+        m.displayname, m.description, m.imageurl, m.version, m.license, m.sourceurl,
+        m.formaturl, m.tags, m.language, m.status, m.ext,
+        COALESCE(r.categories, 0) AS categories, COALESCE(r.records, 0) AS records,
+        r.updated_ts
+      FROM (
+        SELECT contract_id, project, type,
+          COUNT(DISTINCT category) AS categories, COUNT(*) AS records, MAX(updated_ts) AS updated_ts
+        FROM magi_datastore_records GROUP BY contract_id, project, type
+      ) r
+      FULL OUTER JOIN (
+        SELECT * FROM magi_datastore_meta WHERE level = 'type'
+      ) m ON m.contract_id = r.contract_id AND m.project = r.project AND m.type = r.type;
+
+  # Categories of each type: those with records and those that only have metadata
+  - name: magi_datastore_categories
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_categories AS
+      SELECT COALESCE(r.contract_id, m.contract_id) AS contract_id,
+        COALESCE(r.project, m.project) AS project,
+        COALESCE(r.type, m.type) AS type,
+        COALESCE(r.category, m.category) AS category,
+        COALESCE(r.project, m.project) || ':' || COALESCE(r.type, m.type)
+          || ':' || COALESCE(r.category, m.category) AS path,
+        m.displayname, m.description, m.imageurl, m.version, m.license, m.sourceurl,
+        m.formaturl, m.tags, m.language, m.status, m.ext,
+        COALESCE(r.records, 0) AS records, r.updated_ts
+      FROM (
+        SELECT contract_id, project, type, category, COUNT(*) AS records, MAX(updated_ts) AS updated_ts
+        FROM magi_datastore_records GROUP BY contract_id, project, type, category
+      ) r
+      FULL OUTER JOIN (
+        SELECT * FROM magi_datastore_meta WHERE level = 'category'
+      ) m ON m.contract_id = r.contract_id AND m.project = r.project
+         AND m.type = r.type AND m.category = r.category;
+
+  # The whole tree above the records, one row per node, for browsing:
+  # children of a node are the rows whose parent is its path.
+  - name: magi_datastore_tree
+    sql: |
+      CREATE OR REPLACE VIEW magi_datastore_tree AS
+      SELECT contract_id, 'project'::text AS level, project AS path, NULL::text AS parent,
+        project, NULL::text AS type, NULL::text AS category,
+        displayname, description, imageurl, tags, status, records, updated_ts
+      FROM magi_datastore_projects
+      UNION ALL
+      SELECT contract_id, 'type', path, project, project, type, NULL,
+        displayname, description, imageurl, tags, status, records, updated_ts
+      FROM magi_datastore_types
+      UNION ALL
+      SELECT contract_id, 'category', path, project || ':' || type, project, type, category,
+        displayname, description, imageurl, tags, status, records, updated_ts
+      FROM magi_datastore_categories;
